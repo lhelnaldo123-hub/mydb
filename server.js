@@ -67,6 +67,12 @@ if (!colsOf('users').includes('phone')) { // upgrade users table from an older v
 }
 if (!colsOf('files').includes('uid')) db.exec('ALTER TABLE files ADD COLUMN uid TEXT');
 db.exec('CREATE TABLE IF NOT EXISTS rules (project_id TEXT PRIMARY KEY, rules TEXT NOT NULL)');
+// usage counters per project / day / area (db, auth, files), shown in the console's Usage tabs
+db.exec('CREATE TABLE IF NOT EXISTS usage (project_id TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, reads INTEGER NOT NULL DEFAULT 0, writes INTEGER NOT NULL DEFAULT 0, deletes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, day, kind))');
+function track(pid, kind, method) {
+  const f = method === 'DELETE' ? 'deletes' : method === 'GET' ? 'reads' : 'writes';
+  db.prepare(`INSERT INTO usage (project_id,day,kind,${f}) VALUES (?,?,?,1) ON CONFLICT(project_id,day,kind) DO UPDATE SET ${f}=${f}+1`).run(pid, new Date().toISOString().slice(0, 10), kind);
+}
 const newSecret = () => 'mydb_secret_' + crypto.randomBytes(24).toString('hex');
 for (const p of db.prepare('SELECT id FROM projects WHERE secret_key IS NULL').all()) db.prepare('UPDATE projects SET secret_key=? WHERE id=?').run(newSecret(), p.id);
 
@@ -177,6 +183,7 @@ function makeBackup() {
   return name;
 }
 function backupTick() {
+  try { db.prepare('DELETE FROM usage WHERE day < ?').run(new Date(Date.now() - 90 * 86400000).toISOString().slice(0, 10)); } catch {}
   try { const b = listBackups(); if (!b.length || now() - b[0].created > BACKUP_EVERY_H * 3600000) console.log('Backup created:', makeBackup()); }
   catch (e) { console.error('Backup failed:', e.message); }
 }
@@ -488,8 +495,8 @@ async function paymentWebhook(req, res, provider, pid) {
 // Web files live in public/, or sit next to server.js if you upload everything into one flat folder
 const FLAT = !fs.existsSync(path.join(__dirname, 'public'));
 const PUBLIC_DIR = FLAT ? __dirname : path.join(__dirname, 'public');
-const PUBLIC_FILES = new Set(['index.html', 'mydb.js']);
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
+const PUBLIC_FILES = new Set(['index.html', 'mydb.js', 'sw.js', 'manifest.webmanifest', 'mydb-icon-192.png', 'mydb-icon-512.png']);
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.webmanifest': 'application/manifest+json', '.png': 'image/png' };
 
 async function handle(req, res) {
   const url = new URL(req.url, 'http://x');
@@ -502,7 +509,7 @@ async function handle(req, res) {
     const full = path.join(PUBLIC_DIR, file);
     // flat layout (no public/ folder): only the two web files are ever served, never server.js and friends
     if (!full.startsWith(PUBLIC_DIR) || (FLAT && !PUBLIC_FILES.has(file)) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) return send(res, 404, { error: 'Not found' });
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(full)] || 'application/octet-stream' });
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(full)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
     return res.end(fs.readFileSync(full));
   }
 
@@ -548,6 +555,12 @@ async function handle(req, res) {
         return send(res, 200, maskSettings(clean, req, parts[2]));
       }
     }
+    if (parts[1] === 'projects' && parts[2] && parts[3] === 'usage' && req.method === 'GET') {
+      const since = new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10), one = (q) => db.prepare(q).get(parts[2]);
+      return send(res, 200, { rows: db.prepare('SELECT day,kind,reads,writes,deletes FROM usage WHERE project_id=? AND day>=? ORDER BY day').all(parts[2], since),
+        totals: { docs: one('SELECT COUNT(*) c FROM docs WHERE project_id=?').c, dbBytes: one('SELECT COALESCE(SUM(LENGTH(data)),0) c FROM docs WHERE project_id=?').c,
+          users: one('SELECT COUNT(*) c FROM users WHERE project_id=?').c, files: one('SELECT COUNT(*) c FROM files WHERE project_id=?').c, bytes: one('SELECT COALESCE(SUM(size),0) c FROM files WHERE project_id=?').c } });
+    }
     if (parts[1] === 'projects' && parts[2] && parts[3] === 'users' && req.method === 'GET')
       return send(res, 200, db.prepare('SELECT id,email,phone,name,created_at FROM users WHERE project_id=? ORDER BY created_at DESC').all(parts[2]));
     if (parts[1] === 'projects' && parts[2] && parts[3] === 'users' && parts[4] && req.method === 'DELETE') {
@@ -557,7 +570,7 @@ async function handle(req, res) {
     if (parts[1] === 'projects' && parts[2] && req.method === 'DELETE') {
       db.prepare('DELETE FROM docs WHERE project_id=?').run(parts[2]);
       db.prepare('DELETE FROM users WHERE project_id=?').run(parts[2]);
-      for (const t of ['rules', 'settings', 'identities', 'phone_codes', 'phone_sends', 'payments']) db.prepare(`DELETE FROM ${t} WHERE project_id=?`).run(parts[2]);
+      for (const t of ['rules', 'settings', 'identities', 'phone_codes', 'phone_sends', 'payments', 'usage']) db.prepare(`DELETE FROM ${t} WHERE project_id=?`).run(parts[2]);
       db.prepare('DELETE FROM files WHERE project_id=?').run(parts[2]);
       fs.rmSync(path.join(FILES_DIR, parts[2]), { recursive: true, force: true });
       sync.deleteProject(parts[2]);
@@ -580,6 +593,7 @@ async function handle(req, res) {
   const origin = req.headers.origin, allowedOrigins = getSettings(pid).allowed_origins || [];
   if (!isSecret && origin && allowedOrigins.length && !allowedOrigins.includes(origin)) return send(res, 403, { error: `Origin ${origin} is not allowed for this project. Add it to allowed_origins in the console.` });
   const [, col, id, extra] = parts;
+  if (col) res.on('finish', () => { try { track(pid, col === 'auth' ? 'auth' : col === 'files' ? 'files' : 'db', req.method); } catch {} });
   const tokenStr = (req.headers.authorization || '').replace(/^Bearer /, '') || url.searchParams.get('token') || '';
   const tokData = tokenStr && verify(tokenStr, pid);
   const userRec = tokData ? db.prepare('SELECT id,email,phone,name,photo,tv FROM users WHERE project_id=? AND id=?').get(pid, tokData.sub) : null;
