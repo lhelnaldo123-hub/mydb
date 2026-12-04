@@ -1,0 +1,12 @@
+{
+  "name": "mydb",
+  "version": "1.0.0",
+  "description": "Self-hosted Firebase-style database + API (zero dependencies)",
+  "main": "start.js",
+  "scripts": {
+    "start": "node start.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}
