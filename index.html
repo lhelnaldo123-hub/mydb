@@ -1,144 +1,100 @@
 <!doctype html>
 <html lang="en"><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>MyDB Console</title>
 <style>
-:root{--bg:#fff;--fg:#1a1a1a;--mut:#6b7280;--card:#f6f7f9;--bd:#e3e5e8;--ac:#4f46e5}
-@media(prefers-color-scheme:dark){:root{--bg:#111318;--fg:#eceef1;--mut:#9aa1ac;--card:#1b1e25;--bd:#2c3039;--ac:#818cf8}}
-*{box-sizing:border-box}body{margin:0;font:15px system-ui,sans-serif;background:var(--bg);color:var(--fg);padding:16px;max-width:900px;margin:auto}
-h1{font-size:20px}h2{font-size:16px;margin:20px 0 8px}
-input,button,textarea{font:inherit;padding:9px 11px;border-radius:8px;border:1px solid var(--bd);background:var(--card);color:var(--fg)}
-button{background:var(--ac);color:#fff;border:0;cursor:pointer}button.g{background:var(--card);color:var(--fg);border:1px solid var(--bd)}
-.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.row input{flex:1;min-width:140px}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px;margin:8px 0}
-code,pre{font:12px ui-monospace,monospace;word-break:break-all;white-space:pre-wrap}.mut{color:var(--mut);font-size:13px}
-.doc{border-top:1px solid var(--bd);padding:8px 0}.hide{display:none}textarea{width:100%;min-height:90px;font-family:ui-monospace,monospace}
+:root{--bg:#f6f8fc;--sf:#fff;--fg:#1f1f1f;--mut:#5f6368;--bd:#dadce0;--ac:#1a73e8;--acb:#e8f0fe;--dg:#d93025}
+@media(prefers-color-scheme:dark){:root{--bg:#131314;--sf:#1e1f20;--fg:#e3e3e3;--mut:#9aa0a6;--bd:#3c4043;--ac:#8ab4f8;--acb:#283141;--dg:#f28b82}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,sans-serif}
+button,input,textarea,select{font:inherit;color:var(--fg)}
+input,textarea,select{width:100%;padding:10px 12px;border:1px solid var(--bd);border-radius:8px;background:var(--sf);margin:4px 0 10px}
+textarea{font:13px ui-monospace,monospace;min-height:120px}
+button{padding:9px 16px;border-radius:20px;border:1px solid var(--bd);background:var(--sf);cursor:pointer}
+button.p{background:var(--ac);border-color:var(--ac);color:#fff}@media(prefers-color-scheme:dark){button.p{color:#131314}}
+button.d{color:var(--dg)}button:focus-visible,a:focus-visible{outline:2px solid var(--ac)}
+a{color:var(--ac)}h1{font-size:22px;margin:0 0 14px}h2{font-size:16px;margin:20px 0 8px}
+.top{position:sticky;top:0;z-index:5;display:flex;gap:8px;align-items:center;padding:8px 12px;background:var(--sf);border-bottom:1px solid var(--bd)}
+.top select{margin:0;flex:1;min-width:0}.menu{border:0;font-size:22px;padding:4px 10px}
+#nav{position:fixed;top:0;bottom:0;left:0;width:270px;background:var(--sf);border-right:1px solid var(--bd);transform:translateX(-100%);transition:transform .2s;z-index:9;padding:12px 8px;overflow:auto}
+#nav.o{transform:none}#shade{display:none;position:fixed;inset:0;background:#0006;z-index:8}#nav.o+#shade{display:block}
+#nav b{display:block;padding:8px 14px 14px;font-size:18px}
+#nav button{display:block;width:100%;text-align:left;border:0;border-radius:0 24px 24px 0;padding:12px 16px;margin:2px 0;background:none}
+#nav button.on{background:var(--acb);color:var(--ac);font-weight:600}
+main{padding:16px;max-width:760px;margin:auto}
+.card{background:var(--sf);border:1px solid var(--bd);border-radius:12px;padding:14px;margin:10px 0}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.mut{color:var(--mut);font-size:13px}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:10px}.stats div{background:var(--sf);border:1px solid var(--bd);border-radius:12px;padding:12px}.stats b{font-size:26px;display:block}
+code,pre{font:12px ui-monospace,monospace;word-break:break-all;white-space:pre-wrap;margin:0}pre{max-height:170px;overflow:auto}
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--bd);margin-bottom:12px}.tabs button{border:0;border-radius:0;background:none;padding:10px 14px}.tabs .on{border-bottom:2px solid var(--ac);color:var(--ac)}
+.chip{padding:6px 12px;font-size:14px}.chip.on{background:var(--acb);color:var(--ac);border-color:var(--ac)}
+#login{max-width:340px;margin:20vh auto;padding:16px}@media(min-width:900px){#nav{transform:none}#shade{display:none!important}main,.top{margin-left:270px}.menu{display:none}}
+@media(min-width:900px){.top{margin-left:270px}}
 </style></head><body>
-<h1>MyDB Console</h1>
-
-<div id="login"><div class="row"><input id="pw" type="password" placeholder="Admin password"><button onclick="login()">Log in</button></div><div id="lerr" class="mut"></div></div>
-
-<div id="app" class="hide">
-  <h2>Backups</h2>
-  <div class="mut">Automatic snapshots are kept on this server. <b>Also download a full backup now and then and keep it somewhere else.</b> It contains everything: database, files and keys. Keep it private.</div>
-  <div class="row"><button onclick="backupNow()">Back up now</button><button class="g" onclick="downloadBackup()">Download full backup</button></div>
-  <div id="syncst" class="mut"></div>
-  <div id="backups" class="mut"></div>
-
-  <h2>Projects</h2>
-  <div class="row"><input id="pname" placeholder="New project name"><button onclick="createProject()">Create</button></div>
-  <div id="projects"></div>
-
-  <div id="browser" class="hide">
-    <h2>Data: <span id="pn"></span></h2>
-    <div class="row"><select id="cols" onchange="loadDocs()" style="padding:9px;border-radius:8px"></select>
-      <input id="newcol" placeholder="or new collection name"><button class="g" onclick="useNew()">Use</button></div>
-    <textarea id="json" placeholder='{"name":"Ann","age":30}'></textarea>
-    <div class="row"><button onclick="addDoc()">Add document</button><span class="mut" id="live"></span></div>
-    <div id="docs"></div>
-
-    <h2>Security rules</h2>
-    <div class="mut">Per collection. Operations: read, create, update, delete. Levels: public, auth (signed in), owner (creator only), none (secret key only). "*" = default.</div>
-    <textarea id="rules" style="min-height:170px"></textarea>
-    <div class="row"><button onclick="saveRules()">Save rules</button><span class="mut" id="rmsg"></span></div>
-
-    <h2>Sign-in methods</h2>
-    <div class="mut">Email/password is always on. Add Google, GitHub or phone below, then save. <code id="cb"></code></div>
-    <textarea id="settings" style="min-height:230px"></textarea>
-    <div class="row"><button onclick="saveSettings()">Save sign-in settings</button><span class="mut" id="smsg"></span></div>
-
-    <h2>Files</h2>
-    <div class="row"><input type="file" id="fup"><button onclick="upFile()">Upload</button></div>
-    <div id="files"></div>
-
-    <h2>App users</h2>
-    <div id="users"></div>
-  </div>
+<div id="login"><h1>MyDB Console</h1><input id="pw" type="password" placeholder="Admin password" autocomplete="current-password"><button class="p" onclick="login()">Sign in</button><p class="mut" id="lerr"></p></div>
+<div id="app" hidden>
+ <nav id="nav"></nav><div id="shade" onclick="drawer(0)"></div>
+ <div class="top"><button class="menu" onclick="drawer(1)" aria-label="Menu">☰</button><select id="psel" onchange="pick(this.value)" aria-label="Project"></select></div>
+ <main id="main"></main>
 </div>
-
-<script src="/mydb.js"></script>
+<script src="mydb.js"></script>
 <script>
-let PW='', cur=null, mdb=null, col=null, unsub=null;
-const $=id=>document.getElementById(id);
-const esc=s=>String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-async function admin(method,path,body){
-  const r=await fetch(path,{method,headers:{'Content-Type':'application/json','x-admin-password':PW},body:body&&JSON.stringify(body)});
-  const j=await r.json(); if(!r.ok) throw new Error(j.error); return j;
-}
-async function login(){
-  PW=$('pw').value;
-  try{await admin('GET','/admin/projects');$('login').classList.add('hide');$('app').classList.remove('hide');loadProjects();loadBackups();}
-  catch(e){$('lerr').textContent=e.message}
-}
-async function loadBackups(){
-  const sy=await admin('GET','/admin/sync');
-  $('syncst').textContent=!sy.enabled?'Cloud sync: off':sy.lastError?'Cloud sync: ERROR - '+sy.lastError:sy.lastSync?'Cloud sync: on, last copied '+new Date(sy.lastSync).toLocaleTimeString():'Cloud sync: on, waiting for first copy';
-  const b=await admin('GET','/admin/backups');
-  $('backups').innerHTML=b.length?b.map(x=>`${esc(x.name)} · ${(x.size/1024).toFixed(0)} KB · ${new Date(x.created).toLocaleString()}`).join('<br>'):'No snapshots yet.';
-}
-async function backupNow(){await admin('POST','/admin/backups');loadBackups();}
-async function downloadBackup(){
-  const r=await fetch('/admin/backup/download',{headers:{'x-admin-password':PW}});
-  if(!r.ok){alert((await r.json()).error);return;}
-  const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='mydb-backup-'+new Date().toISOString().slice(0,10)+'.tar.gz';a.click();
-}
-async function loadProjects(){
-  const ps=await admin('GET','/admin/projects');
-  $('projects').innerHTML=ps.map(p=>`<div class="card"><b>${esc(p.name)}</b>
-    <div class="mut">Public API key (safe in your app; rules apply):</div><code>${p.api_key}</code>
-    <div class="mut">Secret key (server only, bypasses rules. Never put it in an app):</div><code>${p.secret_key}</code>
-    <div class="row"><button onclick='openProject(${JSON.stringify(p)})'>Open data</button>
-    <button class="g" onclick="navigator.clipboard.writeText('${p.api_key}')">Copy public key</button>
-    <button class="g" onclick="navigator.clipboard.writeText('${p.secret_key}')">Copy secret key</button>
-    <button class="g" onclick="delProject('${p.id}')">Delete</button></div></div>`).join('')||'<p class="mut">No projects yet.</p>';
-}
-async function createProject(){const n=$('pname').value.trim();if(!n)return;await admin('POST','/admin/projects',{name:n});$('pname').value='';loadProjects();}
-async function delProject(id){if(confirm('Delete project and ALL its data?')){await admin('DELETE','/admin/projects/'+id);$('browser').classList.add('hide');loadProjects();}}
-async function openProject(p){
-  cur=p;mdb=new MyDB(location.origin,p.secret_key);$('pn').textContent=p.name;$('browser').classList.remove('hide');
-  const cs=await mdb.collections();$('cols').innerHTML=cs.map(c=>`<option value="${esc(c.name)}">${esc(c.name)} (${c.count})</option>`).join('');
-  col=cs[0]?.name||null;loadDocs();loadFiles();loadUsers();loadRules();loadSettings();
-}
-function useNew(){const n=$('newcol').value.trim();if(!n)return;col=n;$('cols').insertAdjacentHTML('afterbegin',`<option value="${esc(n)}">${esc(n)} (0)</option>`);$('cols').value=n;loadDocs();}
-async function loadDocs(){
-  col=$('cols').value||col;if(!col)return;if(unsub)unsub();
-  const render=async()=>{const ds=await mdb.collection(col).list({limit:100});
-    $('docs').innerHTML=ds.map(d=>`<div class="doc"><pre>${esc(JSON.stringify(d,null,2))}</pre>
-    <button class="g" onclick="delDoc('${d.id}')">Delete</button></div>`).join('')||'<p class="mut">Empty collection.</p>';};
-  await render();
-  unsub=mdb.collection(col).onSnapshot(()=>{render();$('live').textContent='● live';});
-}
-async function addDoc(){
-  try{await mdb.collection(col).add(JSON.parse($('json').value||'{}'));$('json').value='';}catch(e){alert(e.message)}
-}
-async function loadRules(){$('rules').value=JSON.stringify(await admin('GET','/admin/projects/'+cur.id+'/rules'),null,2);$('rmsg').textContent='';}
-async function saveRules(){
-  try{await admin('PUT','/admin/projects/'+cur.id+'/rules',JSON.parse($('rules').value));$('rmsg').textContent='Saved ✓';}
-  catch(e){$('rmsg').textContent=e.message}
-}
-const SETTINGS_HELP={allowed_origins:['https://your-app.com','http://localhost:5173'],google:{client_id:''},github:{client_id:'',client_secret:''},phone:{provider:'twilio',account_sid:'',auth_token:'',from:'+1555...',daily_limit:100}};
-async function loadSettings(){
-  const s=await admin('GET','/admin/projects/'+cur.id+'/settings');const cb=s._callback_urls;delete s._callback_urls;
-  $('cb').textContent='GitHub callback URL: '+cb.github;
-  $('settings').value=JSON.stringify(Object.keys(s).length?s:SETTINGS_HELP,null,2);$('smsg').textContent='';
-}
-async function saveSettings(){
-  try{const s=JSON.parse($('settings').value);await admin('PUT','/admin/projects/'+cur.id+'/settings',s);$('smsg').textContent='Saved ✓';loadSettings();}
-  catch(e){$('smsg').textContent=e.message}
-}
-async function loadFiles(){
-  const fs=await mdb.files.list();
-  $('files').innerHTML=fs.map(f=>`<div class="doc"><a href="${mdb.files.url(f.id)}" target="_blank">${esc(f.name)}</a>
-   <span class="mut">${(f.size/1024).toFixed(1)} KB</span> <button class="g" onclick="delFile('${f.id}')">Delete</button></div>`).join('')||'<p class="mut">No files.</p>';
-}
-async function upFile(){const f=$('fup').files[0];if(!f)return;try{await mdb.files.upload(f);$('fup').value='';loadFiles();}catch(e){alert(e.message)}}
-async function delFile(id){await mdb.files.delete(id);loadFiles();}
-async function loadUsers(){
-  const us=await admin('GET','/admin/projects/'+cur.id+'/users');
-  $('users').innerHTML=us.map(u=>`<div class="doc">${esc(u.email||u.phone||u.name||u.id)} <span class="mut">${new Date(u.created_at).toLocaleDateString()}</span>
-   <button class="g" onclick="delUser('${u.id}')">Remove</button></div>`).join('')||'<p class="mut">No users yet.</p>';
-}
-async function delUser(id){if(confirm('Remove this user?')){await admin('DELETE','/admin/projects/'+cur.id+'/users/'+id);loadUsers();}}
-async function delDoc(id){await mdb.collection(col).delete(id);}
+let PW=sessionStorage.getItem('pw')||'',P=[],cur=null,db=null,view='overview',col=null,unsub=null,authTab='users';
+const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const adm=async(m,p,b)=>{const r=await fetch(p,{method:m,headers:{'Content-Type':'application/json','x-admin-password':PW},body:b&&JSON.stringify(b)});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.statusText);return j};
+const NAV=[['overview','Project overview'],['auth','Authentication'],['data','Firestore database'],['storage','Storage'],['rules','Rules'],['settings','Settings & backups']];
+const copy=t=>navigator.clipboard.writeText(t).then(()=>alert('Copied'));
+const drawer=o=>$('#nav').classList.toggle('o',!!o);
+function nav(){$('#nav').innerHTML='<b>MyDB</b>'+NAV.map(([k,n])=>`<button class="${k==view?'on':''}" onclick="go('${k}')">${n}</button>`).join('')}
+async function login(){PW=$('#pw').value;try{P=await adm('GET','/admin/projects');sessionStorage.setItem('pw',PW);start()}catch(e){$('#lerr').textContent=e.message}}
+async function start(){$('#login').hidden=true;$('#app').hidden=false;await reload()}
+async function reload(id){P=await adm('GET','/admin/projects');cur=P.find(p=>p.id==(id||cur?.id))||P[0]||null;db=cur?new MyDB(location.origin,cur.secret_key):null;
+ $('#psel').innerHTML=P.map(p=>`<option value="${p.id}" ${p.id==cur?.id?'selected':''}>${esc(p.name)}</option>`).join('')+'<option value="+">+ New project</option>';go(view)}
+async function pick(v){if(v=='+'){const n=prompt('Project name');if(n){const p=await adm('POST','/admin/projects',{name:n});return reload(p.id)}return reload()}reload(v)}
+function go(v){view=v;drawer(0);if(unsub){unsub();unsub=null}nav();const m=$('#main');if(!cur&&v!='settings'){m.innerHTML='<h1>Welcome</h1><p>Create your first project with the project menu above (choose “+ New project”).</p>';return}m.innerHTML='<p class="mut">Loading…</p>';V[v]().catch(e=>m.innerHTML=`<p style="color:var(--dg)">${esc(e.message)}</p>`)}
+const V={};
+V.overview=async()=>{const [cs,us,fs,sy]=await Promise.all([db.collections(),adm('GET',`/admin/projects/${cur.id}/users`),db.files.list(),adm('GET','/admin/sync')]);
+ $('#main').innerHTML=`<h1>${esc(cur.name)}</h1><div class="stats"><div><b>${cs.reduce((a,c)=>a+c.count,0)}</b>documents in ${cs.length} collections</div><div><b>${us.length}</b>users</div><div><b>${fs.length}</b>files</div><div><b>${sy.enabled?(sy.lastError?'Error':'On'):'Off'}</b>cloud sync</div></div>
+ <h2>API keys</h2><div class="card"><div class="mut">Public key: put this in your apps. Your security rules apply to it.</div><code>${cur.api_key}</code><div class="row" style="margin-top:8px"><button onclick="copy('${cur.api_key}')">Copy public key</button></div></div>
+ <div class="card"><div class="mut">Secret key: servers only. It skips all rules. Never put it in an app or share a screenshot of it.</div><code id="sk">••••••••••••••••</code><div class="row" style="margin-top:8px"><button onclick="$('#sk').textContent='${cur.secret_key}'">Show</button><button onclick="copy('${cur.secret_key}')">Copy secret key</button></div></div>
+ <h2>Use it in an app</h2><div class="card"><pre>&lt;script src="${location.origin}/mydb.js"&gt;&lt;/script&gt;
+const db = new MyDB("${location.origin}", "PUBLIC_KEY");
+await db.collection("notes").add({text: "hi"});</pre></div>`};
+V.auth=async()=>{const m=$('#main'),tabs=`<h1>Authentication</h1><div class="tabs"><button class="${authTab=='users'?'on':''}" onclick="authTab='users';go('auth')">Users</button><button class="${authTab=='sign'?'on':''}" onclick="authTab='sign';go('auth')">Sign-in method</button></div>`;
+ if(authTab=='users'){const us=await adm('GET',`/admin/projects/${cur.id}/users`);m.innerHTML=tabs+(us.map(u=>`<div class="card row"><div style="flex:1;min-width:0"><b>${esc(u.email||u.phone||u.name||u.id)}</b><div class="mut">${esc(u.name||'')} · joined ${new Date(u.created_at).toLocaleDateString()}<br>uid: ${u.id}</div></div><button class="d" onclick="delUser('${u.id}')">Delete</button></div>`).join('')||'<p class="mut">No users yet. They appear when someone signs up through your app.</p>');return}
+ const s=await adm('GET',`/admin/projects/${cur.id}/settings`),g=s.google||{},h=s.github||{},t=s.phone||{};
+ m.innerHTML=tabs+`<p class="mut">Email and password is always on. Turn on more below.</p>
+ <div class="card"><b>Allowed websites</b><div class="mut">Where your apps live, one per line or comma separated (needed for GitHub login).</div><textarea id="o" style="min-height:70px">${esc((s.allowed_origins||[]).join('\n'))}</textarea></div>
+ <div class="card"><b>Google</b><div class="mut">Web client ID</div><input id="gi" value="${esc(g.client_id)}"></div>
+ <div class="card"><b>GitHub</b><div class="mut">Callback URL to register: <code>${esc(s._callback_urls.github)}</code></div><input id="hi" placeholder="Client ID" value="${esc(h.client_id)}"><input id="hs" type="password" placeholder="Client secret" value="${esc(h.client_secret)}"></div>
+ <div class="card"><b>Phone (Twilio, costs money per SMS)</b><input id="ts" placeholder="Account SID" value="${esc(t.account_sid)}"><input id="tt" type="password" placeholder="Auth token" value="${esc(t.auth_token)}"><input id="tf" placeholder="Twilio number, e.g. +15551234567" value="${esc(t.from)}"></div>
+ <button class="p" onclick="saveSign(${t.daily_limit||100})">Save sign-in methods</button> <span class="mut" id="sm"></span>`};
+async function saveSign(dl){const s={allowed_origins:$('#o').value.split(/[\s,]+/).filter(Boolean)};if($('#gi').value.trim())s.google={client_id:$('#gi').value.trim()};if($('#hi').value.trim())s.github={client_id:$('#hi').value.trim(),client_secret:$('#hs').value};
+ if($('#ts').value.trim())s.phone={provider:'twilio',account_sid:$('#ts').value.trim(),auth_token:$('#tt').value,from:$('#tf').value.trim(),daily_limit:dl};
+ try{await adm('PUT',`/admin/projects/${cur.id}/settings`,s);$('#sm').textContent='Saved'}catch(e){$('#sm').textContent=e.message}}
+async function delUser(id){if(confirm('Delete this user?')){await adm('DELETE',`/admin/projects/${cur.id}/users/${id}`);go('auth')}}
+V.data=async()=>{const cs=await db.collections();if(!col||(!cs.find(c=>c.name==col)&&!window._newcol))col=cs[0]?.name||null;
+ $('#main').innerHTML=`<h1>Firestore database</h1><div class="row">${cs.map(c=>`<button class="chip ${c.name==col?'on':''}" onclick="col='${c.name}';go('data')">${esc(c.name)} (${c.count})</button>`).join('')}<button class="chip" onclick="newCol()">+ Start collection</button></div><div id="docs"></div>`;
+ if(!col){$('#docs').innerHTML='<p class="mut">No data yet. Tap “Start collection” to add your first document.</p>';return}
+ const draw=async()=>{const ds=await db.collection(col).list({limit:200});$('#docs').innerHTML=`<h2>${esc(col)}</h2><button class="p" onclick="addForm()">+ Add document</button><div id="af"></div>`+(ds.map(d=>{const {id,_createdAt,_updatedAt,...rest}=d;return `<div class="card" id="d_${id}"><div class="row"><b style="flex:1">${id}</b><button onclick='editDoc("${id}")'>Edit</button><button class="d" onclick="delDoc('${id}')">Delete</button></div><pre>${esc(JSON.stringify(rest,null,2))}</pre></div>`}).join('')||'<p class="mut">Empty collection.</p>')};
+ await draw();unsub=db.collection(col).onSnapshot(()=>{if(!document.querySelector('#docs textarea'))draw()})};
+function newCol(){const n=prompt('Collection name (letters, numbers, - and _)');if(n){col=n.trim();window._newcol=1;go('data');setTimeout(addForm,300)}}
+function addForm(){$('#af').innerHTML=`<div class="card"><input id="nid" placeholder="Document ID (optional)"><textarea id="nj">{\n  "name": "example"\n}</textarea><div class="row"><button class="p" onclick="saveDoc()">Save</button><button onclick="go('data')">Cancel</button></div></div>`}
+async function saveDoc(){try{const o=JSON.parse($('#nj').value),id=$('#nid').value.trim();if(id)await db.collection(col).set(id,o);else await db.collection(col).add(o);window._newcol=0;go('data')}catch(e){alert('Could not save: '+e.message)}}
+async function editDoc(id){const d=await db.collection(col).get(id);delete d.id;delete d._createdAt;delete d._updatedAt;$('#d_'+id).innerHTML=`<b>${id}</b><textarea id="ej">${esc(JSON.stringify(d,null,2))}</textarea><div class="row"><button class="p" onclick="upDoc('${id}')">Save</button><button onclick="go('data')">Cancel</button></div>`}
+async function upDoc(id){try{await db.collection(col).set(id,JSON.parse($('#ej').value));go('data')}catch(e){alert('Could not save: '+e.message)}}
+async function delDoc(id){if(confirm('Delete this document?')){await db.collection(col).delete(id);go('data')}}
+V.storage=async()=>{const fs=await db.files.list();$('#main').innerHTML=`<h1>Storage</h1><div class="card"><input type="file" id="fu"><button class="p" onclick="upFile()">Upload file</button></div>`+(fs.map(f=>`<div class="card row"><div style="flex:1;min-width:0"><a href="${db.files.url(f.id)}" target="_blank" rel="noopener">${esc(f.name)}</a><div class="mut">${(f.size/1024).toFixed(1)} KB · ${esc(f.type)}</div></div><button class="d" onclick="delFile('${f.id}')">Delete</button></div>`).join('')||'<p class="mut">No files yet.</p>')};
+async function upFile(){const f=$('#fu').files[0];if(!f)return alert('Choose a file first');try{await db.files.upload(f);go('storage')}catch(e){alert(e.message)}}
+async function delFile(id){if(confirm('Delete this file?')){await db.files.delete(id);go('storage')}}
+V.rules=async()=>{const r=await adm('GET',`/admin/projects/${cur.id}/rules`);$('#main').innerHTML=`<h1>Rules</h1><p class="mut">Who can read, create, update and delete, per collection. Levels: <b>public</b> (anyone), <b>auth</b> (signed in), <b>owner</b> (the person who created it), <b>none</b> (secret key only). "*" is the default for every collection.</p><textarea id="rj" style="min-height:260px">${esc(JSON.stringify(r,null,2))}</textarea><button class="p" onclick="saveRules()">Save rules</button> <span class="mut" id="rm"></span>`};
+async function saveRules(){try{await adm('PUT',`/admin/projects/${cur.id}/rules`,JSON.parse($('#rj').value));$('#rm').textContent='Saved'}catch(e){$('#rm').textContent=e.message}}
+V.settings=async()=>{const [sy,bk]=await Promise.all([adm('GET','/admin/sync'),adm('GET','/admin/backups')]);
+ $('#main').innerHTML=`<h1>Settings & backups</h1><div class="card"><b>Cloud sync</b><div class="mut">${!sy.enabled?'Off: data lives only on this server.':sy.lastError?'Error: '+esc(sy.lastError):sy.lastSync?'On. Last copied '+new Date(sy.lastSync).toLocaleString():'On. Waiting for the first copy.'}</div></div>
+ <div class="card"><b>Backups</b><div class="mut">Snapshots on this server, newest first. Also download a full backup now and then and keep it somewhere private.</div><div class="mut">${bk.map(b=>esc(b.name)+' · '+(b.size/1024).toFixed(0)+' KB').join('<br>')||'None yet'}</div><div class="row" style="margin-top:10px"><button class="p" onclick="adm('POST','/admin/backups').then(()=>go('settings'))">Back up now</button><button onclick="dl()">Download full backup</button></div></div>
+ ${cur?`<div class="card"><b>Danger zone</b><div class="mut">Deletes ${esc(cur.name)} with all its data, users and files.</div><button class="d" onclick="delProj()">Delete project</button></div>`:''}
+ <button onclick="sessionStorage.clear();location.reload()">Sign out</button>`};
+async function dl(){const r=await fetch('/admin/backup/download',{headers:{'x-admin-password':PW}});if(!r.ok)return alert((await r.json()).error);const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='mydb-backup-'+new Date().toISOString().slice(0,10)+'.tar.gz';a.click()}
+async function delProj(){if(confirm('Delete project '+cur.name+' and ALL its data?')&&prompt('Type the project name to confirm')==cur.name){await adm('DELETE','/admin/projects/'+cur.id);cur=null;view='overview';reload()}}
+$('#pw').addEventListener('keydown',e=>e.key=='Enter'&&login());
+if(PW)adm('GET','/admin/projects').then(start).catch(()=>{});
 </script></body></html>
