@@ -46,6 +46,15 @@ class MyDB {
       delete: (id) => self._req('DELETE', `/v1/files/${id}`),
       url: (id) => `${self.url}/v1/files/${id}?key=${encodeURIComponent(self.key)}` + (self.token ? `&token=${self.token}` : ''),
     };
+    // Payments (Paystack / Stripe, set up per project in the console):
+    // const { url } = await db.payments.checkout({ provider: 'paystack', items: [{ id: productId, qty: 2 }], callback_url: location.href }); location.href = url;
+    // The server prices the order from your "products" documents (field: price), saves it in "orders" and marks it paid when the provider confirms.
+    this.payments = {
+      checkout: (opts) => self._req('POST', '/v1/payments/initialize', opts),
+      get: (ref) => self._req('GET', `/v1/payments/${ref}`),
+      verify: (ref) => self._req('POST', `/v1/payments/${ref}/verify`), // ask the provider now (use after the customer returns)
+      list: () => self._req('GET', '/v1/payments'),
+    };
   }
   async _req(method, path, body) {
     const r = await fetch(this.url + path, {
