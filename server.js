@@ -48,6 +48,10 @@ db.exec(`
     project_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL,
     PRIMARY KEY (project_id, id));
   CREATE INDEX IF NOT EXISTS idx_docs_created ON docs (project_id, collection, created_at);
+  CREATE TABLE IF NOT EXISTS payments (
+    project_id TEXT NOT NULL, ref TEXT NOT NULL, provider TEXT NOT NULL, provider_ref TEXT, amount INTEGER NOT NULL, currency TEXT NOT NULL,
+    status TEXT NOT NULL, uid TEXT, email TEXT, order_id TEXT, created_at INTEGER NOT NULL, paid_at INTEGER,
+    PRIMARY KEY (project_id, ref));
 `);
 
 // migrations for databases created by earlier versions
@@ -73,8 +77,13 @@ const OPS = ['read', 'create', 'update', 'delete'];
 const DEFAULT_RULES = { read: 'auth', create: 'auth', update: 'owner', delete: 'owner' };
 const FILE_DEFAULT = { read: 'public', create: 'auth', update: 'none', delete: 'owner' };
 const storedRules = (pid) => { const r = db.prepare('SELECT rules FROM rules WHERE project_id=?').get(pid); return r ? JSON.parse(r.rules) : null; };
+// payments and orders are written by the server only (a customer must never be able to mark an order "paid" themselves)
+const PAY_DEFAULT = { read: 'owner', create: 'auth', update: 'none', delete: 'none' }; // create = who may start a checkout from the app
+const ORDER_DEFAULT = { read: 'owner', create: 'none', update: 'none', delete: 'none' };
 function rulesFor(pid, col) {
   const all = storedRules(pid) || {};
+  if (col === 'payments') return { ...PAY_DEFAULT, ...(all.payments || {}) };
+  if (col === 'orders') return { ...ORDER_DEFAULT, ...(all.orders || {}) };
   if (col === 'files') return { ...FILE_DEFAULT, ...(all.files || {}) }; // files don't inherit "*"
   return { ...DEFAULT_RULES, ...(all['*'] || {}), ...(all[col] || {}) };
 }
@@ -214,11 +223,14 @@ const verifyState = (s) => { const [p, sig] = String(s).split('.'); if (!sig || 
 const hits = new Map(); // in-memory rate limiter: key -> [timestamps]
 const overLimit = (key, max, windowMs) => { const t = now(), a = (hits.get(key) || []).filter((x) => t - x < windowMs); a.push(t); hits.set(key, a); return a.length > max; };
 
-function maskSettings(s, req) {
+function maskSettings(s, req, pid) {
   const c = JSON.parse(JSON.stringify(s));
   if (c.github?.client_secret) c.github.client_secret = MASK;
   if (c.phone?.auth_token) c.phone.auth_token = MASK;
-  c._callback_urls = { github: baseUrl(req) + '/v1/auth/github/callback' };
+  if (c.paystack?.secret_key) c.paystack.secret_key = MASK;
+  if (c.stripe?.secret_key) c.stripe.secret_key = MASK;
+  if (c.stripe?.webhook_secret) c.stripe.webhook_secret = MASK;
+  c._callback_urls = { github: baseUrl(req) + '/v1/auth/github/callback', paystack_webhook: baseUrl(req) + '/hooks/paystack/' + pid, stripe_webhook: baseUrl(req) + '/hooks/stripe/' + pid };
   return c;
 }
 function cleanSettings(inp, old) {
@@ -244,6 +256,15 @@ function cleanSettings(inp, old) {
     }
     out.phone = o;
   }
+  const keep = (x) => (x === MASK ? null : x);
+  if (inp.paystack !== undefined) { const k = String(inp.paystack?.secret_key || '').trim(); if (k) out.paystack = { secret_key: k === MASK ? old.paystack?.secret_key || '' : k }; }
+  if (inp.stripe !== undefined) {
+    const k = String(inp.stripe?.secret_key || '').trim(), w = String(inp.stripe?.webhook_secret || '').trim();
+    if (k) out.stripe = { secret_key: k === MASK ? old.stripe?.secret_key || '' : k, webhook_secret: w === MASK ? old.stripe?.webhook_secret || '' : w };
+  }
+  if (inp.currency !== undefined && String(inp.currency).trim()) { const c = String(inp.currency).trim().toUpperCase(); if (!/^[A-Z]{3}$/.test(c)) throw new Error('currency must be a 3-letter code like NGN or USD'); out.currency = c; }
+  if (inp.signup_per_hour !== undefined) out.signup_per_hour = Math.min(Math.max(parseInt(inp.signup_per_hour) || 60, 1), 100000);
+  for (const k of ['paystack', 'stripe', 'currency', 'signup_per_hour']) if (inp[k] === undefined && old[k] !== undefined) out[k] = old[k];
   return out;
 }
 
@@ -327,6 +348,142 @@ async function githubCallback(req, res, url) {
   } catch (e) { return back('mydb_error=' + encodeURIComponent(e.message)); }
 }
 
+// ---------- payments (Paystack + Stripe): each project uses its OWN keys, saved in its settings ----------
+const PAYSTACK_BASE = process.env.PAYSTACK_BASE || 'https://api.paystack.co';
+const STRIPE_BASE = process.env.STRIPE_BASE || 'https://api.stripe.com';
+const payRow = (p) => ({ ref: p.ref, provider: p.provider, amount: p.amount / 100, currency: p.currency, status: p.status, order_id: p.order_id, created_at: p.created_at, paid_at: p.paid_at });
+
+function markPaid(pid, ref, provider, amount, currency) {
+  const p = db.prepare('SELECT * FROM payments WHERE project_id=? AND ref=?').get(pid, ref);
+  if (!p || p.provider !== provider || p.status === 'paid') return false;
+  if ((amount != null && Number(amount) !== p.amount) || (currency && String(currency).toUpperCase() !== p.currency)) { console.warn(`Payment ${ref}: amount/currency did not match, ignored`); return false; }
+  const t = now();
+  db.prepare("UPDATE payments SET status='paid', paid_at=? WHERE project_id=? AND ref=?").run(t, pid, ref);
+  if (p.order_id) { // the order the server created for this checkout becomes "paid"; apps listening in realtime see it immediately
+    const o = db.prepare("SELECT * FROM docs WHERE project_id=? AND collection='orders' AND id=?").get(pid, p.order_id);
+    if (o) {
+      const data = { ...JSON.parse(o.data), status: 'paid', paid_at: t };
+      db.prepare("UPDATE docs SET data=?, updated_at=? WHERE project_id=? AND collection='orders' AND id=?").run(JSON.stringify(data), t, pid, p.order_id);
+      broadcast(pid, 'orders', { type: 'modified', doc: { id: p.order_id, ...data, _createdAt: o.created_at, _updatedAt: t } });
+    }
+  }
+  return true;
+}
+
+async function refreshPayment(pid, p) { // asks the provider directly (use it if a webhook is late or not set up yet)
+  if (p.status !== 'pending') return;
+  const s = getSettings(pid);
+  try {
+    if (p.provider === 'paystack' && s.paystack?.secret_key) {
+      const j = await (await fetch(`${PAYSTACK_BASE}/transaction/verify/${encodeURIComponent(p.ref)}`, { headers: { Authorization: 'Bearer ' + s.paystack.secret_key } })).json();
+      if (j.data?.status === 'success') markPaid(pid, p.ref, 'paystack', j.data.amount, j.data.currency);
+    } else if (p.provider === 'stripe' && s.stripe?.secret_key && p.provider_ref) {
+      const j = await (await fetch(`${STRIPE_BASE}/v1/checkout/sessions/${encodeURIComponent(p.provider_ref)}`, { headers: { Authorization: 'Bearer ' + s.stripe.secret_key } })).json();
+      if (j.payment_status === 'paid') markPaid(pid, p.ref, 'stripe', j.amount_total, j.currency);
+    }
+  } catch (e) { console.error('Payment check failed:', e.message); }
+}
+
+async function startCheckout(req, res, pid, user, isSecret) {
+  const s = getSettings(pid), b = await readBody(req);
+  const provider = String(b.provider || '').toLowerCase();
+  if (!['paystack', 'stripe'].includes(provider) || !s[provider]?.secret_key) return send(res, 400, { error: `${provider || 'A payment provider'} is not set up for this project. Add its keys in the console.` });
+  const currency = String(b.currency || s.currency || 'NGN').toUpperCase();
+  if (!/^[A-Z]{3}$/.test(currency)) return send(res, 400, { error: 'Bad currency' });
+  let amount, items = null;
+  if (Array.isArray(b.items) && b.items.length) { // the server prices the order from your own documents: customers can't change the price
+    if (b.items.length > 100) return send(res, 400, { error: 'Too many items' });
+    items = []; let total = 0;
+    for (const it of b.items) {
+      const colName = String(it.collection || 'products'), qty = Math.floor(Number(it.qty ?? 1));
+      if (!NAME_RE.test(colName) || !NAME_RE.test(String(it.id || '')) || !(qty >= 1 && qty <= 1000)) return send(res, 400, { error: 'Each item needs an id and a quantity from 1 to 1000' });
+      const d = db.prepare('SELECT data FROM docs WHERE project_id=? AND collection=? AND id=?').get(pid, colName, String(it.id));
+      if (!d) return send(res, 400, { error: `Item not found: ${colName}/${it.id}` });
+      const doc = JSON.parse(d.data), price = Number(doc.price);
+      if (!(price > 0) || !Number.isFinite(price)) return send(res, 400, { error: `Item ${it.id} has no valid "price" field` });
+      total += Math.round(price * 100) * qty;
+      items.push({ collection: colName, id: String(it.id), name: doc.name ?? String(it.id), price, qty });
+    }
+    amount = total;
+  } else {
+    if (!isSecret) return send(res, 403, { error: 'Send items [{id, qty}] so the server can work out the price, or call this with the secret key from your own server.' });
+    amount = Math.round(Number(b.amount) * 100);
+  }
+  if (!Number.isSafeInteger(amount) || amount < 1 || amount > 1e11) return send(res, 400, { error: 'Bad amount' });
+  const email = String(b.email || user?.email || '').trim();
+  if (provider === 'paystack' && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return send(res, 400, { error: 'Paystack needs the customer email' });
+  let callback = ''; if (b.callback_url) {
+    try { const u = new URL(String(b.callback_url)); if (!/^https?:$/.test(u.protocol)) throw 0; callback = u.href; } catch { return send(res, 400, { error: 'Bad callback_url' }); }
+    const allowed = s.allowed_origins || [];
+    if (!isSecret && allowed.length && !allowed.includes(new URL(callback).origin)) return send(res, 400, { error: 'callback_url must be one of your allowed websites' });
+  }
+  if (provider === 'stripe' && !callback) return send(res, 400, { error: 'Stripe needs callback_url (where to send the customer after paying)' });
+
+  const ref = uid(), t = now(); let orderId = null;
+  if (items) {
+    orderId = uid();
+    const od = { items, total: amount / 100, currency, status: 'pending', payment_ref: ref, provider, ...(user ? { _uid: user.id } : {}) };
+    db.prepare('INSERT INTO docs VALUES (?,?,?,?,?,?)').run(pid, 'orders', orderId, JSON.stringify(od), t, t);
+    broadcast(pid, 'orders', { type: 'added', doc: { id: orderId, ...od, _createdAt: t, _updatedAt: t } });
+  }
+  db.prepare('INSERT INTO payments (project_id,ref,provider,amount,currency,status,uid,email,order_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+    .run(pid, ref, provider, amount, currency, 'pending', user ? user.id : null, email || null, orderId, t);
+  const failIt = (msg) => {
+    db.prepare("UPDATE payments SET status='failed' WHERE project_id=? AND ref=?").run(pid, ref);
+    if (orderId) { const o = db.prepare("SELECT data FROM docs WHERE project_id=? AND collection='orders' AND id=?").get(pid, orderId); if (o) db.prepare("UPDATE docs SET data=? WHERE project_id=? AND collection='orders' AND id=?").run(JSON.stringify({ ...JSON.parse(o.data), status: 'failed' }), pid, orderId); }
+    return send(res, 502, { error: msg });
+  };
+  try {
+    let url, providerRef;
+    const meta = b.metadata && typeof b.metadata === 'object' && !Array.isArray(b.metadata) ? b.metadata : {};
+    if (provider === 'paystack') {
+      const r = await fetch(`${PAYSTACK_BASE}/transaction/initialize`, { method: 'POST', headers: { Authorization: 'Bearer ' + s.paystack.secret_key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, amount, currency, reference: ref, ...(callback ? { callback_url: callback } : {}), metadata: { ...meta, order_id: orderId } }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.status) return failIt(j.message || 'Paystack rejected the request');
+      url = j.data.authorization_url; providerRef = j.data.reference;
+    } else {
+      const sep = callback.includes('?') ? '&' : '?';
+      const form = new URLSearchParams({ mode: 'payment', 'line_items[0][price_data][currency]': currency.toLowerCase(), 'line_items[0][price_data][product_data][name]': String(b.description || 'Order').slice(0, 120),
+        'line_items[0][price_data][unit_amount]': String(amount), 'line_items[0][quantity]': '1', success_url: callback + sep + 'mydb_ref=' + ref, cancel_url: String(b.cancel_url || callback),
+        client_reference_id: ref, 'metadata[ref]': ref, ...(email ? { customer_email: email } : {}) });
+      const r = await fetch(`${STRIPE_BASE}/v1/checkout/sessions`, { method: 'POST', headers: { Authorization: 'Bearer ' + s.stripe.secret_key, 'Content-Type': 'application/x-www-form-urlencoded' }, body: form });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.url) return failIt(j.error?.message || 'Stripe rejected the request');
+      url = j.url; providerRef = j.id;
+    }
+    db.prepare('UPDATE payments SET provider_ref=? WHERE project_id=? AND ref=?').run(providerRef, pid, ref);
+    return send(res, 201, { ref, url, order_id: orderId, amount: amount / 100, currency });
+  } catch (e) { return failIt('Could not reach ' + provider); }
+}
+
+// The provider calls this after a payment. Anyone can post to it, so the signature is checked before anything is believed.
+async function paymentWebhook(req, res, provider, pid) {
+  if (req.method !== 'POST') return send(res, 405, { error: 'POST only' });
+  let raw; try { raw = await readRaw(req, 1_000_000); } catch { return send(res, 413, { error: 'Too large' }); }
+  const s = getSettings(pid);
+  try {
+    let ref = null, amount = null, currency = null;
+    if (provider === 'paystack') {
+      const sk = s.paystack?.secret_key; if (!sk) return send(res, 400, { error: 'Paystack is not set up for this project' });
+      if (!safeEqual(crypto.createHmac('sha512', sk).update(raw).digest('hex'), req.headers['x-paystack-signature'] || '')) return send(res, 401, { error: 'Bad signature' });
+      const ev = JSON.parse(raw.toString());
+      if (ev.event === 'charge.success') { ref = ev.data?.reference; amount = ev.data?.amount; currency = ev.data?.currency; }
+    } else if (provider === 'stripe') {
+      const wh = s.stripe?.webhook_secret; if (!wh) return send(res, 400, { error: 'Stripe webhook secret is not set for this project' });
+      const hdr = String(req.headers['stripe-signature'] || ''), ts = /t=(\d+)/.exec(hdr)?.[1];
+      const sigs = [...hdr.matchAll(/v1=([0-9a-f]+)/g)].map((m) => m[1]);
+      if (!ts || Math.abs(now() / 1000 - Number(ts)) > 300) return send(res, 400, { error: 'Bad or old timestamp' });
+      const want = crypto.createHmac('sha256', wh).update(ts + '.').update(raw).digest('hex');
+      if (!sigs.some((x) => safeEqual(x, want))) return send(res, 401, { error: 'Bad signature' });
+      const ev = JSON.parse(raw.toString()), o = ev.data?.object;
+      if (['checkout.session.completed', 'checkout.session.async_payment_succeeded'].includes(ev.type) && o?.payment_status === 'paid') { ref = o.client_reference_id; amount = o.amount_total; currency = o.currency; }
+    } else return send(res, 404, { error: 'Not found' });
+    if (ref) markPaid(pid, String(ref), provider, amount, currency);
+    return send(res, 200, { received: true });
+  } catch { return send(res, 400, { error: 'Bad webhook' }); }
+}
+
 // ---------- request handler ----------
 // Web files live in public/, or sit next to server.js if you upload everything into one flat folder
 const FLAT = !fs.existsSync(path.join(__dirname, 'public'));
@@ -340,7 +497,7 @@ async function handle(req, res) {
   if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
 
   // static files (dashboard + sdk)
-  if (!['admin', 'v1'].includes(parts[0])) {
+  if (!['admin', 'v1', 'hooks'].includes(parts[0])) {
     const file = url.pathname === '/' ? 'index.html' : parts.join('/');
     const full = path.join(PUBLIC_DIR, file);
     // flat layout (no public/ folder): only the two web files are ever served, never server.js and friends
@@ -384,11 +541,11 @@ async function handle(req, res) {
     }
     if (parts[1] === 'projects' && parts[2] && parts[3] === 'settings') {
       const old = getSettings(parts[2]);
-      if (req.method === 'GET') return send(res, 200, maskSettings(old, req));
+      if (req.method === 'GET') return send(res, 200, maskSettings(old, req, parts[2]));
       if (req.method === 'PUT') {
         let clean; try { clean = cleanSettings(await readBody(req), old); } catch (e) { return send(res, 400, { error: e.message }); }
         db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(project_id) DO UPDATE SET data=excluded.data').run(parts[2], JSON.stringify(clean));
-        return send(res, 200, maskSettings(clean, req));
+        return send(res, 200, maskSettings(clean, req, parts[2]));
       }
     }
     if (parts[1] === 'projects' && parts[2] && parts[3] === 'users' && req.method === 'GET')
@@ -400,7 +557,7 @@ async function handle(req, res) {
     if (parts[1] === 'projects' && parts[2] && req.method === 'DELETE') {
       db.prepare('DELETE FROM docs WHERE project_id=?').run(parts[2]);
       db.prepare('DELETE FROM users WHERE project_id=?').run(parts[2]);
-      for (const t of ['rules', 'settings', 'identities', 'phone_codes', 'phone_sends']) db.prepare(`DELETE FROM ${t} WHERE project_id=?`).run(parts[2]);
+      for (const t of ['rules', 'settings', 'identities', 'phone_codes', 'phone_sends', 'payments']) db.prepare(`DELETE FROM ${t} WHERE project_id=?`).run(parts[2]);
       db.prepare('DELETE FROM files WHERE project_id=?').run(parts[2]);
       fs.rmSync(path.join(FILES_DIR, parts[2]), { recursive: true, force: true });
       sync.deleteProject(parts[2]);
@@ -410,6 +567,7 @@ async function handle(req, res) {
     return send(res, 404, { error: 'Not found' });
   }
 
+  if (parts[0] === 'hooks' && parts[1] && parts[2] && NAME_RE.test(parts[2])) return paymentWebhook(req, res, parts[1], parts[2]);
   if (parts[0] === 'v1' && parts[1] === 'auth' && parts[2] === 'github' && parts[3] === 'callback' && req.method === 'GET') return githubCallback(req, res, url);
 
   // ----- data API: public API key (rules apply) or secret key (full access, server-side only) -----
@@ -438,7 +596,7 @@ async function handle(req, res) {
   // ----- user auth -----
   if (col === 'auth') {
     if (id === 'signup' && req.method === 'POST') {
-      if (overLimit('signup:' + clientIp(req), 10, 3600000)) return send(res, 429, { error: 'Too many sign-ups from this address. Try again later.' });
+      if (overLimit('signup:' + pid + ':' + clientIp(req), getSettings(pid).signup_per_hour || 60, 3600000)) return send(res, 429, { error: 'Too many sign-ups from this address. Try again later.' });
       const { email, password } = await readBody(req);
       const em = String(email || '').trim().toLowerCase();
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)) return send(res, 400, { error: 'Invalid email' });
@@ -502,6 +660,24 @@ async function handle(req, res) {
       if (!safeEqual(codeHash(pid, phone, String(code || '')), row_.hash)) return send(res, 401, { error: 'Wrong code' });
       db.prepare('DELETE FROM phone_codes WHERE project_id=? AND phone=?').run(pid, phone);
       return send(res, 200, issue(pid, findOrCreateUser(pid, 'phone', phone, { phone })));
+    }
+    return send(res, 404, { error: 'Not found' });
+  }
+
+  // ----- payments -----
+  if (col === 'payments') {
+    if (!id && req.method === 'GET') {
+      if (!isSecret && !user) return deny();
+      const q = 'SELECT * FROM payments WHERE project_id=?' + (isSecret ? '' : ' AND uid=?') + ' ORDER BY created_at DESC LIMIT 200';
+      return send(res, 200, db.prepare(q).all(...(isSecret ? [pid] : [pid, user.id])).map(payRow));
+    }
+    if (id === 'initialize' && req.method === 'POST') return ok('create', undefined) ? startCheckout(req, res, pid, user, isSecret) : deny();
+    if (id && NAME_RE.test(id)) {
+      let p = db.prepare('SELECT * FROM payments WHERE project_id=? AND ref=?').get(pid, id);
+      if (!p) return send(res, 404, { error: 'Not found' });
+      if (!ok('read', p.uid ?? null)) return deny();
+      if (!extra && req.method === 'GET') return send(res, 200, payRow(p));
+      if (extra === 'verify' && req.method === 'POST') { await refreshPayment(pid, p); p = db.prepare('SELECT * FROM payments WHERE project_id=? AND ref=?').get(pid, id); return send(res, 200, payRow(p)); }
     }
     return send(res, 404, { error: 'Not found' });
   }
