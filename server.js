@@ -67,6 +67,11 @@ if (!colsOf('users').includes('phone')) { // upgrade users table from an older v
 }
 if (!colsOf('files').includes('uid')) db.exec('ALTER TABLE files ADD COLUMN uid TEXT');
 db.exec('CREATE TABLE IF NOT EXISTS rules (project_id TEXT PRIMARY KEY, rules TEXT NOT NULL)');
+db.exec(`CREATE TABLE IF NOT EXISTS rules_history (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, rules TEXT NOT NULL, created_at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS apps (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, origin TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS sites (slug TEXT PRIMARY KEY, project_id TEXT NOT NULL, files INTEGER NOT NULL, bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS site_files (slug TEXT NOT NULL, path TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY (slug, path));`);
+if (!colsOf('users').includes('disabled')) db.exec('ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0');
 // usage counters per project / day / area (db, auth, files), shown in the console's Usage tabs
 db.exec('CREATE TABLE IF NOT EXISTS usage (project_id TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, reads INTEGER NOT NULL DEFAULT 0, writes INTEGER NOT NULL DEFAULT 0, deletes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, day, kind))');
 function track(pid, kind, method) {
@@ -86,8 +91,8 @@ const storedRules = (pid) => { const r = db.prepare('SELECT rules FROM rules WHE
 // payments and orders are written by the server only (a customer must never be able to mark an order "paid" themselves)
 const PAY_DEFAULT = { read: 'owner', create: 'auth', update: 'none', delete: 'none' }; // create = who may start a checkout from the app
 const ORDER_DEFAULT = { read: 'owner', create: 'none', update: 'none', delete: 'none' };
-function rulesFor(pid, col) {
-  const all = storedRules(pid) || {};
+function rulesFor(pid, col, draft) {
+  const all = draft || storedRules(pid) || {};
   if (col === 'payments') return { ...PAY_DEFAULT, ...(all.payments || {}) };
   if (col === 'orders') return { ...ORDER_DEFAULT, ...(all.orders || {}) };
   if (col === 'files') return { ...FILE_DEFAULT, ...(all.files || {}) }; // files don't inherit "*"
@@ -127,6 +132,54 @@ function readRaw(req, maxBytes) {
 }
 const SAFE_INLINE = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'video/mp4', 'video/webm', 'audio/mpeg', 'audio/wav', 'application/pdf']);
 const NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+// ---------- hosting: unzip an uploaded site and serve it from the database (so cloud sync backs it up too) ----------
+const zlib = require('node:zlib');
+// Hosting on subdomains: set SITES_DOMAIN=aaron.app and point *.aaron.app at this server, then every site is served at <name>.aaron.app
+const SITES_DOMAIN = (process.env.SITES_DOMAIN || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^\*?\./, '').replace(/\/.*$/, '');
+function siteOrigin(origin, pid) {
+  const m = SITES_DOMAIN && origin ? String(origin).match(/^https?:\/\/([a-z0-9-]{2,40})\.([^/:]+)(:\d+)?$/) : null;
+  return !!m && m[2] === SITES_DOMAIN && !!db.prepare('SELECT 1 FROM sites WHERE slug=? AND project_id=?').get(m[1], pid);
+}
+const SITE_MAX = (Number(process.env.SITE_MAX_MB) || 15) * 1024 * 1024;
+function unzip(buf) {
+  let e = buf.length - 22; while (e >= 0 && buf.readUInt32LE(e) !== 0x06054b50) e--;
+  if (e < 0) throw new Error('That is not a zip file');
+  const n = buf.readUInt16LE(e + 10); let p = buf.readUInt32LE(e + 16), total = 0; const out = [];
+  if (n > 2000) throw new Error('Too many files (max 2000)');
+  for (let i = 0; i < n; i++) {
+    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error('Damaged zip file');
+    const method = buf.readUInt16LE(p + 10), csize = buf.readUInt32LE(p + 20), usize = buf.readUInt32LE(p + 24);
+    const nl = buf.readUInt16LE(p + 28), xl = buf.readUInt16LE(p + 30), cl = buf.readUInt16LE(p + 32), lo = buf.readUInt32LE(p + 42);
+    const name = buf.toString('utf8', p + 46, p + 46 + nl).replace(/\\/g, '/').replace(/^(\.\/)+/, ''); p += 46 + nl + xl + cl;
+    if (name.endsWith('/') || /(^|\/)(__MACOSX|\.git|\.DS_Store|node_modules)(\/|$)/.test(name)) continue;
+    if (name.startsWith('/') || name.split('/').includes('..')) throw new Error('Unsafe file name in zip');
+    total += usize; if (total > SITE_MAX) throw new Error(`Site is bigger than ${SITE_MAX / 1048576} MB`);
+    const st = lo + 30 + buf.readUInt16LE(lo + 26) + buf.readUInt16LE(lo + 28), raw = buf.subarray(st, st + csize);
+    if (method !== 0 && method !== 8) throw new Error('Unsupported zip compression');
+    out.push([name, method === 0 ? raw : zlib.inflateRawSync(raw, { maxOutputLength: usize + 1 })]);
+  }
+  const tops = new Set(out.map(([n]) => n.split('/')[0]));
+  if (tops.size === 1 && out.every(([n]) => n.includes('/')) && !out.some(([n]) => n === 'index.html')) for (const f of out) f[0] = f[0].slice(f[0].indexOf('/') + 1); // zip of a folder
+  if (!out.some(([n]) => n === 'index.html')) throw new Error('No index.html found at the top of the zip');
+  return out;
+}
+const SITE_MIME = { '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json', '.webmanifest': 'application/manifest+json',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8',
+  '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.mp3': 'audio/mpeg', '.mp4': 'video/mp4', '.webm': 'video/webm', '.pdf': 'application/pdf', '.map': 'application/json' };
+function serveSite(res, url, parts) {
+  const slug = parts[1];
+  if (!/^[a-z0-9-]{2,40}$/.test(slug) || !db.prepare('SELECT 1 FROM sites WHERE slug=?').get(slug)) return send(res, 404, { error: 'Site not found' });
+  if (parts.length === 2 && !url.pathname.endsWith('/')) { res.writeHead(301, { Location: url.pathname + '/' + url.search }); return res.end(); }
+  let rel; try { rel = decodeURIComponent(parts.slice(2).join('/')); } catch { return send(res, 400, { error: 'Bad path' }); }
+  const get = (f) => db.prepare('SELECT data FROM site_files WHERE slug=? AND path=?').get(slug, f);
+  let f = rel && !url.pathname.endsWith('/') ? get(rel) : null, name = rel;
+  if (!f) { name = (rel ? rel.replace(/\/?$/, '/') : '') + 'index.html'; f = get(name); }
+  if (!f && !path.extname(rel)) { name = 'index.html'; f = get(name); } // single-page apps
+  if (!f) return send(res, 404, { error: 'File not found' });
+  res.writeHead(200, { 'Content-Type': SITE_MIME[path.extname(name).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' });
+  res.end(f.data);
+}
 
 // ---------- realtime (Server-Sent Events) ----------
 const listeners = new Map(); // "projectId/collection" -> Set<res>
@@ -503,8 +556,12 @@ async function handle(req, res) {
   const parts = url.pathname.split('/').filter(Boolean);
   if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
 
+  const host = String(req.headers.host || '').split(':')[0].toLowerCase();
+  if (SITES_DOMAIN && host.endsWith('.' + SITES_DOMAIN) && (req.method === 'GET' || req.method === 'HEAD')) return serveSite(res, url, ['s', host.slice(0, -SITES_DOMAIN.length - 1), ...parts]);
+  if (parts[0] === 's' && parts[1] && (req.method === 'GET' || req.method === 'HEAD')) return serveSite(res, url, parts);
+
   // static files (dashboard + sdk)
-  if (!['admin', 'v1', 'hooks'].includes(parts[0])) {
+  if (!['admin', 'v1', 'hooks', 's'].includes(parts[0])) {
     const file = url.pathname === '/' ? 'index.html' : parts.join('/');
     const full = path.join(PUBLIC_DIR, file);
     // flat layout (no public/ folder): only the two web files are ever served, never server.js and friends
@@ -518,6 +575,7 @@ async function handle(req, res) {
     const ak = 'admin' + clientIp(req);
     if (throttled(ak)) return send(res, 429, { error: 'Too many attempts. Try again in 15 minutes.' });
     if (!safeEqual(req.headers['x-admin-password'] || '', ADMIN_PASSWORD)) { markFail(ak); return send(res, 401, { error: 'Bad admin password' }); }
+    if (parts[1] === 'config' && req.method === 'GET') return send(res, 200, { sitesDomain: SITES_DOMAIN });
     if (parts[1] === 'sync' && req.method === 'GET') return send(res, 200, sync.status());
     if (parts[1] === 'backups' && req.method === 'GET') return send(res, 200, listBackups());
     if (parts[1] === 'backups' && req.method === 'POST') { try { return send(res, 201, { name: makeBackup() }); } catch (e) { return send(res, 500, { error: e.message }); } }
@@ -532,6 +590,89 @@ async function handle(req, res) {
         return send(res, 201, p);
       }
     }
+    if (parts[1] === 'projects' && parts[2] && parts[3] === 'rules' && parts[4] === 'history' && req.method === 'GET') {
+      if (!db.prepare('SELECT 1 FROM rules_history WHERE project_id=?').get(parts[2]))
+        db.prepare('INSERT INTO rules_history (project_id,rules,created_at) VALUES (?,?,?)').run(parts[2], JSON.stringify(storedRules(parts[2]) || { '*': DEFAULT_RULES, files: FILE_DEFAULT }), now());
+      if (parts[5]) { const h = db.prepare('SELECT rules FROM rules_history WHERE project_id=? AND id=?').get(parts[2], Number(parts[5])); return h ? send(res, 200, JSON.parse(h.rules)) : send(res, 404, { error: 'Not found' }); }
+      return send(res, 200, db.prepare('SELECT id,created_at FROM rules_history WHERE project_id=? ORDER BY id DESC LIMIT 30').all(parts[2]));
+    }
+    if (parts[1] === 'projects' && parts[2] && parts[3] === 'rules' && parts[4] === 'test' && req.method === 'POST') {
+      const b = await readBody(req), c = String(b.collection || '').trim();
+      if (c !== '*' && !NAME_RE.test(c)) return send(res, 400, { error: 'Enter a collection name (or files)' });
+      if (!OPS.includes(b.op)) return send(res, 400, { error: 'Bad operation' });
+      const lvl = rulesFor(parts[2], c, b.rules && typeof b.rules === 'object' && !Array.isArray(b.rules) ? b.rules : null)[b.op];
+      const ok = allow(lvl, b.who === 'anon' ? null : { id: 'u1' }, b.op === 'create' ? undefined : b.who === 'owner' ? 'u1' : 'u2');
+      const why = { public: 'Anyone with your public key can do this.', auth: 'Only signed-in users can do this.', owner: 'Only the signed-in user who created the document can do this.', none: 'Only your secret key (servers) can do this.' }[lvl];
+      return send(res, 200, { allowed: ok, level: lvl, why });
+    }
+    if (parts[1] === 'projects' && parts[2] && parts[3] === 'apps') {
+      if (req.method === 'GET') return send(res, 200, db.prepare('SELECT id,name,origin,created_at FROM apps WHERE project_id=? ORDER BY created_at DESC').all(parts[2]));
+      if (req.method === 'POST') {
+        const b = await readBody(req), name = String(b.name || '').trim().slice(0, 60); let origin = '';
+        if (!name) return send(res, 400, { error: 'Give your app a name' });
+        if (String(b.url || '').trim()) { try { const u = new URL(/^https?:/.test(b.url.trim()) ? b.url.trim() : 'https://' + b.url.trim()); origin = u.origin; } catch { return send(res, 400, { error: 'That link is not valid' }); } }
+        const a = { id: uid(), name, origin, created_at: now() };
+        db.prepare('INSERT INTO apps (id,project_id,name,origin,created_at) VALUES (?,?,?,?,?)').run(a.id, parts[2], a.name, a.origin, a.created_at);
+        if (origin) { const st = getSettings(parts[2]); st.allowed_origins = [...new Set([...(st.allowed_origins || []), origin])];
+          db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(project_id) DO UPDATE SET data=excluded.data').run(parts[2], JSON.stringify(st)); }
+        return send(res, 201, a);
+      }
+      if (req.method === 'DELETE' && parts[4]) {
+        const a = db.prepare('SELECT origin FROM apps WHERE project_id=? AND id=?').get(parts[2], parts[4]);
+        db.prepare('DELETE FROM apps WHERE project_id=? AND id=?').run(parts[2], parts[4]);
+        if (a?.origin && !db.prepare('SELECT 1 FROM apps WHERE project_id=? AND origin=?').get(parts[2], a.origin)) {
+          const st = getSettings(parts[2]); st.allowed_origins = (st.allowed_origins || []).filter((o) => o !== a.origin);
+          db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(project_id) DO UPDATE SET data=excluded.data').run(parts[2], JSON.stringify(st));
+        }
+        return send(res, 200, { deleted: true });
+      }
+    }
+    if (parts[1] === 'projects' && parts[2] && parts[3] === 'sites') {
+      if (req.method === 'GET') return send(res, 200, db.prepare('SELECT slug,files,bytes,updated_at FROM sites WHERE project_id=? ORDER BY updated_at DESC').all(parts[2]));
+      if (req.method === 'POST') {
+        const slug = String(url.searchParams.get('slug') || '').toLowerCase();
+        if (!/^[a-z0-9][a-z0-9-]{1,38}$/.test(slug)) return send(res, 400, { error: 'Site name: 2 to 39 letters, numbers or dashes' });
+        const ex = db.prepare('SELECT project_id FROM sites WHERE slug=?').get(slug);
+        if (ex && ex.project_id !== parts[2]) return send(res, 409, { error: 'That site name is taken. Pick another.' });
+        let buf, files; try { buf = await readRaw(req, SITE_MAX + 1048576); files = unzip(buf); } catch (e) { return send(res, 400, { error: e.message }); }
+        db.exec('BEGIN');
+        try {
+          db.prepare('DELETE FROM site_files WHERE slug=?').run(slug);
+          const ins = db.prepare('INSERT OR REPLACE INTO site_files (slug,path,data) VALUES (?,?,?)'); let bytes = 0;
+          for (const [n, d] of files) { ins.run(slug, n, d); bytes += d.length; }
+          db.prepare('INSERT INTO sites (slug,project_id,files,bytes,updated_at) VALUES (?,?,?,?,?) ON CONFLICT(slug) DO UPDATE SET files=excluded.files,bytes=excluded.bytes,updated_at=excluded.updated_at').run(slug, parts[2], files.length, bytes, now());
+          db.exec('COMMIT');
+        } catch (e) { db.exec('ROLLBACK'); return send(res, 500, { error: e.message }); }
+        return send(res, 201, { slug, files: files.length });
+      }
+      if (req.method === 'DELETE' && parts[4]) {
+        if (db.prepare('SELECT 1 FROM sites WHERE slug=? AND project_id=?').get(parts[4], parts[2])) { db.prepare('DELETE FROM site_files WHERE slug=?').run(parts[4]); db.prepare('DELETE FROM sites WHERE slug=?').run(parts[4]); }
+        return send(res, 200, { deleted: true });
+      }
+    }
+    if (parts[1] === 'projects' && parts[2] && parts[3] === 'users' && req.method === 'POST') {
+      const b = await readBody(req), em = String(b.email || '').trim().toLowerCase();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)) return send(res, 400, { error: 'Invalid email' });
+      if (String(b.password || '').length < 8 || String(b.password).length > 200) return send(res, 400, { error: 'Password must be 8 to 200 characters' });
+      if (db.prepare('SELECT 1 FROM users WHERE project_id=? AND email=?').get(parts[2], em)) return send(res, 409, { error: 'Email already registered' });
+      const id = uid(); db.prepare('INSERT INTO users (project_id,id,email,password,name,email_verified,created_at) VALUES (?,?,?,?,?,1,?)').run(parts[2], id, em, await hashPw(b.password), String(b.name || '').slice(0, 100) || null, now());
+      return send(res, 201, { id, email: em });
+    }
+    if (parts[1] === 'projects' && parts[2] && parts[3] === 'users' && parts[4] && req.method === 'PATCH') {
+      const b = await readBody(req);
+      if (!db.prepare('SELECT 1 FROM users WHERE project_id=? AND id=?').get(parts[2], parts[4])) return send(res, 404, { error: 'User not found' });
+      if (b.disabled !== undefined) db.prepare('UPDATE users SET disabled=?, tv=tv+1 WHERE project_id=? AND id=?').run(b.disabled ? 1 : 0, parts[2], parts[4]);
+      if (b.password !== undefined) {
+        if (String(b.password).length < 8 || String(b.password).length > 200) return send(res, 400, { error: 'Password must be 8 to 200 characters' });
+        db.prepare('UPDATE users SET password=?, tv=tv+1 WHERE project_id=? AND id=?').run(await hashPw(b.password), parts[2], parts[4]);
+      }
+      return send(res, 200, { updated: true });
+    }
+    if (parts[1] === 'projects' && parts[2] && !parts[3] && req.method === 'PATCH') {
+      const n = String((await readBody(req)).name || '').trim().slice(0, 100);
+      if (!n) return send(res, 400, { error: 'name required' });
+      db.prepare('UPDATE projects SET name=? WHERE id=?').run(n, parts[2]); return send(res, 200, { name: n });
+    }
     if (parts[1] === 'projects' && parts[2] && parts[3] === 'rules') {
       if (req.method === 'GET') return send(res, 200, storedRules(parts[2]) || { '*': DEFAULT_RULES, files: FILE_DEFAULT });
       if (req.method === 'PUT') {
@@ -543,6 +684,8 @@ async function handle(req, res) {
           for (const [op, lvl] of Object.entries(ops)) if (!OPS.includes(op) || !LEVELS.includes(lvl)) return send(res, 400, { error: `Bad rule ${c}.${op}=${lvl}. Operations: ${OPS.join(', ')}. Levels: ${LEVELS.join(', ')}` });
         }
         db.prepare('INSERT INTO rules VALUES (?,?) ON CONFLICT(project_id) DO UPDATE SET rules=excluded.rules').run(parts[2], JSON.stringify(r));
+        const lastR = db.prepare('SELECT rules FROM rules_history WHERE project_id=? ORDER BY id DESC LIMIT 1').get(parts[2]);
+        if (!lastR || lastR.rules !== JSON.stringify(r)) db.prepare('INSERT INTO rules_history (project_id,rules,created_at) VALUES (?,?,?)').run(parts[2], JSON.stringify(r), now());
         return send(res, 200, r);
       }
     }
@@ -562,15 +705,16 @@ async function handle(req, res) {
           users: one('SELECT COUNT(*) c FROM users WHERE project_id=?').c, files: one('SELECT COUNT(*) c FROM files WHERE project_id=?').c, bytes: one('SELECT COALESCE(SUM(size),0) c FROM files WHERE project_id=?').c } });
     }
     if (parts[1] === 'projects' && parts[2] && parts[3] === 'users' && req.method === 'GET')
-      return send(res, 200, db.prepare('SELECT id,email,phone,name,created_at FROM users WHERE project_id=? ORDER BY created_at DESC').all(parts[2]));
+      return send(res, 200, db.prepare('SELECT id,email,phone,name,disabled,created_at FROM users WHERE project_id=? ORDER BY created_at DESC').all(parts[2]));
     if (parts[1] === 'projects' && parts[2] && parts[3] === 'users' && parts[4] && req.method === 'DELETE') {
       db.prepare('DELETE FROM users WHERE project_id=? AND id=?').run(parts[2], parts[4]);
       return send(res, 200, { deleted: true });
     }
     if (parts[1] === 'projects' && parts[2] && req.method === 'DELETE') {
+      db.prepare('DELETE FROM site_files WHERE slug IN (SELECT slug FROM sites WHERE project_id=?)').run(parts[2]);
       db.prepare('DELETE FROM docs WHERE project_id=?').run(parts[2]);
       db.prepare('DELETE FROM users WHERE project_id=?').run(parts[2]);
-      for (const t of ['rules', 'settings', 'identities', 'phone_codes', 'phone_sends', 'payments', 'usage']) db.prepare(`DELETE FROM ${t} WHERE project_id=?`).run(parts[2]);
+      for (const t of ['rules', 'settings', 'identities', 'phone_codes', 'phone_sends', 'payments', 'usage', 'rules_history', 'apps', 'sites']) db.prepare(`DELETE FROM ${t} WHERE project_id=?`).run(parts[2]);
       db.prepare('DELETE FROM files WHERE project_id=?').run(parts[2]);
       fs.rmSync(path.join(FILES_DIR, parts[2]), { recursive: true, force: true });
       sync.deleteProject(parts[2]);
@@ -591,13 +735,13 @@ async function handle(req, res) {
   if (!project) return send(res, 401, { error: 'Invalid API key' });
   const pid = project.id;
   const origin = req.headers.origin, allowedOrigins = getSettings(pid).allowed_origins || [];
-  if (!isSecret && origin && allowedOrigins.length && !allowedOrigins.includes(origin)) return send(res, 403, { error: `Origin ${origin} is not allowed for this project. Add it to allowed_origins in the console.` });
+  if (!isSecret && origin && allowedOrigins.length && !allowedOrigins.includes(origin) && origin !== baseUrl(req) && !siteOrigin(origin, pid)) return send(res, 403, { error: `Origin ${origin} is not allowed for this project. Add it to allowed_origins in the console.` });
   const [, col, id, extra] = parts;
   if (col) res.on('finish', () => { try { track(pid, col === 'auth' ? 'auth' : col === 'files' ? 'files' : 'db', req.method); } catch {} });
   const tokenStr = (req.headers.authorization || '').replace(/^Bearer /, '') || url.searchParams.get('token') || '';
   const tokData = tokenStr && verify(tokenStr, pid);
-  const userRec = tokData ? db.prepare('SELECT id,email,phone,name,photo,tv FROM users WHERE project_id=? AND id=?').get(pid, tokData.sub) : null;
-  const user = userRec && (tokData.tv || 0) === userRec.tv ? userRec : null; // revoked tokens stop working
+  const userRec = tokData ? db.prepare('SELECT id,email,phone,name,photo,tv,disabled FROM users WHERE project_id=? AND id=?').get(pid, tokData.sub) : null;
+  const user = userRec && !userRec.disabled && (tokData.tv || 0) === userRec.tv ? userRec : null; // revoked tokens stop working
   const rules = col ? rulesFor(pid, col) : null;
   const ok = (op, owner) => isSecret || allow(rules[op], user, owner);
   const deny = () => send(res, user ? 403 : 401, { error: user ? 'Not allowed by security rules' : 'Sign in required' });
@@ -626,6 +770,7 @@ async function handle(req, res) {
       if (throttled(tk)) return send(res, 429, { error: 'Too many attempts. Try again in 15 minutes.' });
       const u = db.prepare('SELECT * FROM users WHERE project_id=? AND email=?').get(pid, em);
       if (!u || !u.password || !(await checkPw(String(password || '').slice(0, 200), u.password))) { markFail(tk); return send(res, 401, { error: 'Wrong email or password' }); }
+      if (u.disabled) return send(res, 403, { error: 'This account is disabled' });
       return send(res, 200, issue(pid, u));
     }
     if (id === 'me' && req.method === 'GET') return user ? send(res, 200, userRow(user)) : send(res, 401, { error: 'Not signed in' });
