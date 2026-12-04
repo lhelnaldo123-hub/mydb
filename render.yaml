@@ -1,0 +1,26 @@
+# Render Blueprint: free web service + S3-compatible storage (Filebase / Cloudflare R2 / Backblaze B2). See README.
+services:
+  - type: web
+    name: mydb
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: ADMIN_PASSWORD      # you type this in when Render asks
+        sync: false
+      - key: JWT_SECRET          # Render makes a random one for you
+        generateValue: true
+      - key: S3_ENCRYPT_KEY      # Render makes a random one. COPY IT somewhere safe: you need it to restore your data
+        generateValue: true
+      - key: S3_REGION           # Filebase: auto | Cloudflare R2: auto | Backblaze B2: e.g. us-west-004
+        value: auto
+      - key: S3_HISTORY_KEEP     # daily history copies kept in the bucket (Filebase free plan allows ~500 objects)
+        value: "3"
+      - key: S3_ENDPOINT         # Filebase: https://s3.filebase.io | R2: https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+        sync: false
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ACCESS_KEY
+        sync: false
+      - key: S3_SECRET_KEY
+        sync: false
