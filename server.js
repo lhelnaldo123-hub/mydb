@@ -11,6 +11,9 @@ if (sync.enabled && process.env.MYDB_BOOTSTRAPPED !== '1') { console.error('Clou
 
 const PORT = process.env.PORT || 3000;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'change-me';
+if ((ADMIN_PASSWORD === 'change-me' || ADMIN_PASSWORD.length < 8) && process.env.ALLOW_INSECURE !== '1') {
+  console.error('Refusing to start: set ADMIN_PASSWORD to something of 8+ characters (for local testing only, set ALLOW_INSECURE=1).'); process.exit(1);
+}
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const FILES_DIR = path.join(DATA_DIR, 'files');
@@ -90,9 +93,13 @@ function verify(token, pid) {
   if (!safeEqual(sig, ok)) return null;
   try { const d = JSON.parse(Buffer.from(p, 'base64url')); return d.pid === pid && d.exp > Date.now() / 1000 ? d : null; } catch { return null; }
 }
-const hashPw = (pw) => { const salt = crypto.randomBytes(16).toString('hex'); return salt + ':' + crypto.scryptSync(pw, salt, 64).toString('hex'); };
-const checkPw = (pw, stored) => { const [salt, h] = stored.split(':'); return safeEqual(crypto.scryptSync(pw, salt, 64).toString('hex'), h); };
+const scrypt = require('node:util').promisify(crypto.scrypt); // async: hashing a password no longer freezes the whole server
+const hashPw = async (pw) => { const salt = crypto.randomBytes(16).toString('hex'); return salt + ':' + (await scrypt(pw, salt, 64)).toString('hex'); };
+const checkPw = async (pw, stored) => { const [salt, h] = stored.split(':'); return safeEqual((await scrypt(pw, salt, 64)).toString('hex'), h); };
+// Behind a host's proxy every request comes from the proxy's address: use the client address the proxy appended (last entry)
+const clientIp = (req) => { const x = String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean); return x.length ? x[x.length - 1] : req.socket.remoteAddress; };
 const fails = new Map(); // simple login throttle: key -> {n, t}
+setInterval(() => { const t = Date.now(); for (const [k, f] of fails) if (t - f.t > 15 * 60000) fails.delete(k); for (const [k, a] of hits) if (!a.some((x) => t - x < 3600000)) hits.delete(k); }, 600000).unref();
 const throttled = (k) => { const f = fails.get(k); return f && now() - f.t < 15 * 60000 && f.n >= 10; };
 const markFail = (k) => { const f = fails.get(k); fails.set(k, f && now() - f.t < 15 * 60000 ? { n: f.n + 1, t: f.t } : { n: 1, t: now() }); };
 function readRaw(req, maxBytes) {
@@ -164,6 +171,10 @@ function backupTick() {
   try { const b = listBackups(); if (!b.length || now() - b[0].created > BACKUP_EVERY_H * 3600000) console.log('Backup created:', makeBackup()); }
   catch (e) { console.error('Backup failed:', e.message); }
 }
+async function ensureAllFiles() { // with cloud sync, files may live only in the bucket until someone opens them
+  if (!sync.enabled) return;
+  for (const f of db.prepare('SELECT project_id,id FROM files').all()) if (!fs.existsSync(path.join(FILES_DIR, f.project_id, f.id))) await sync.fetchFile(f.project_id, f.id);
+}
 // Full backup = database snapshot + uploaded files + signing key, streamed as a .tar.gz (needs the `tar` command)
 function streamFullBackup(res) {
   const stage = path.join(DATA_DIR, '.stage-' + uid()); fs.mkdirSync(stage);
@@ -179,6 +190,13 @@ function streamFullBackup(res) {
   });
   tar.on('close', cleanup);
   res.on('close', () => { tar.kill(); });
+}
+
+// Filtering by a field creates an index for it the first time (up to 40 fields), so queries stay fast as collections grow
+const indexed = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_g_%'").all().map((x) => x.name));
+function ensureIndex(field) {
+  const name = 'idx_g_' + field; if (indexed.has(name) || indexed.size >= 40) return;
+  db.exec(`CREATE INDEX IF NOT EXISTS "${name}" ON docs (project_id, collection, json_extract(data, '$.${field}'), created_at)`); indexed.add(name);
 }
 
 // ---------- sign-in providers (Google, GitHub, phone) ----------
@@ -333,11 +351,13 @@ async function handle(req, res) {
 
   // ----- admin API (password) -----
   if (parts[0] === 'admin') {
-    if (!safeEqual(req.headers['x-admin-password'] || '', ADMIN_PASSWORD)) return send(res, 401, { error: 'Bad admin password' });
+    const ak = 'admin' + clientIp(req);
+    if (throttled(ak)) return send(res, 429, { error: 'Too many attempts. Try again in 15 minutes.' });
+    if (!safeEqual(req.headers['x-admin-password'] || '', ADMIN_PASSWORD)) { markFail(ak); return send(res, 401, { error: 'Bad admin password' }); }
     if (parts[1] === 'sync' && req.method === 'GET') return send(res, 200, sync.status());
     if (parts[1] === 'backups' && req.method === 'GET') return send(res, 200, listBackups());
     if (parts[1] === 'backups' && req.method === 'POST') { try { return send(res, 201, { name: makeBackup() }); } catch (e) { return send(res, 500, { error: e.message }); } }
-    if (parts[1] === 'backup' && parts[2] === 'download' && req.method === 'GET') return streamFullBackup(res);
+    if (parts[1] === 'backup' && parts[2] === 'download' && req.method === 'GET') { await ensureAllFiles(); return streamFullBackup(res); }
     if (parts[1] === 'projects' && !parts[2]) {
       if (req.method === 'GET') return send(res, 200, db.prepare('SELECT id,name,api_key,secret_key,created_at FROM projects ORDER BY created_at DESC').all());
       if (req.method === 'POST') {
@@ -399,6 +419,8 @@ async function handle(req, res) {
   if (!project && key) { project = db.prepare('SELECT id FROM projects WHERE secret_key=?').get(key); isSecret = !!project; }
   if (!project) return send(res, 401, { error: 'Invalid API key' });
   const pid = project.id;
+  const origin = req.headers.origin, allowedOrigins = getSettings(pid).allowed_origins || [];
+  if (!isSecret && origin && allowedOrigins.length && !allowedOrigins.includes(origin)) return send(res, 403, { error: `Origin ${origin} is not allowed for this project. Add it to allowed_origins in the console.` });
   const [, col, id, extra] = parts;
   const tokenStr = (req.headers.authorization || '').replace(/^Bearer /, '') || url.searchParams.get('token') || '';
   const tokData = tokenStr && verify(tokenStr, pid);
@@ -416,21 +438,22 @@ async function handle(req, res) {
   // ----- user auth -----
   if (col === 'auth') {
     if (id === 'signup' && req.method === 'POST') {
+      if (overLimit('signup:' + clientIp(req), 10, 3600000)) return send(res, 429, { error: 'Too many sign-ups from this address. Try again later.' });
       const { email, password } = await readBody(req);
       const em = String(email || '').trim().toLowerCase();
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)) return send(res, 400, { error: 'Invalid email' });
-      if (String(password || '').length < 8) return send(res, 400, { error: 'Password must be at least 8 characters' });
+      if (String(password || '').length < 8 || String(password).length > 200) return send(res, 400, { error: 'Password must be 8 to 200 characters' });
       if (db.prepare('SELECT 1 FROM users WHERE project_id=? AND email=?').get(pid, em)) return send(res, 409, { error: 'Email already registered' });
       const u = { id: uid(), email: em };
-      db.prepare('INSERT INTO users (project_id,id,email,password,created_at) VALUES (?,?,?,?,?)').run(pid, u.id, em, hashPw(password), now());
+      db.prepare('INSERT INTO users (project_id,id,email,password,created_at) VALUES (?,?,?,?,?)').run(pid, u.id, em, await hashPw(password), now());
       return send(res, 201, { user: u, token: sign(pid, u.id) });
     }
     if (id === 'login' && req.method === 'POST') {
       const { email, password } = await readBody(req);
-      const em = String(email || '').trim().toLowerCase(), tk = pid + em + req.socket.remoteAddress;
+      const em = String(email || '').trim().toLowerCase(), tk = pid + em + clientIp(req);
       if (throttled(tk)) return send(res, 429, { error: 'Too many attempts. Try again in 15 minutes.' });
       const u = db.prepare('SELECT * FROM users WHERE project_id=? AND email=?').get(pid, em);
-      if (!u || !u.password || !checkPw(String(password || ''), u.password)) { markFail(tk); return send(res, 401, { error: 'Wrong email or password' }); }
+      if (!u || !u.password || !(await checkPw(String(password || '').slice(0, 200), u.password))) { markFail(tk); return send(res, 401, { error: 'Wrong email or password' }); }
       return send(res, 200, issue(pid, u));
     }
     if (id === 'me' && req.method === 'GET') return user ? send(res, 200, userRow(user)) : send(res, 401, { error: 'Not signed in' });
@@ -462,7 +485,7 @@ async function handle(req, res) {
       const { phone, code } = await readBody(req);
       if (!/^\+[1-9]\d{7,14}$/.test(String(phone || ''))) return send(res, 400, { error: 'Phone must be in international format, like +15551234567' });
       if (extra === 'send') {
-        if (overLimit('ip:' + req.socket.remoteAddress, 20, 3600000)) return send(res, 429, { error: 'Too many requests. Try again later.' });
+        if (overLimit('ip:' + clientIp(req), 20, 3600000)) return send(res, 429, { error: 'Too many requests. Try again later.' });
         db.prepare('DELETE FROM phone_sends WHERE ts < ?').run(now() - 2 * 86400000);
         if (db.prepare('SELECT COUNT(*) c FROM phone_sends WHERE project_id=? AND phone=? AND ts>?').get(pid, phone, now() - 3600000).c >= 5) return send(res, 429, { error: 'Too many codes for this number. Try again in an hour.' });
         if (db.prepare('SELECT COUNT(*) c FROM phone_sends WHERE project_id=? AND ts>?').get(pid, now() - 86400000).c >= (ph.daily_limit || 100)) return send(res, 429, { error: 'Daily SMS limit reached.' });
@@ -509,6 +532,7 @@ async function handle(req, res) {
     if (id && !f) return send(res, 404, { error: 'Not found' });
     if (id && req.method === 'GET') {
       if (!ok('read', f.uid ?? null)) return deny();
+      if (!fs.existsSync(path.join(dir, id)) && !(await sync.fetchFile(pid, id))) return send(res, 404, { error: 'File data not found' });
       res.writeHead(200, { 'Content-Type': SAFE_INLINE.has(f.type) ? f.type : 'application/octet-stream', 'Content-Length': f.size,
         'Content-Disposition': `${SAFE_INLINE.has(f.type) ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(f.name)}`,
         'X-Content-Type-Options': 'nosniff', ...CORS });
@@ -549,6 +573,7 @@ async function handle(req, res) {
       for (const [f, v] of url.searchParams) {
         if (['limit', 'offset', 'order', 'key', 'token'].includes(f)) continue;
         if (!NAME_RE.test(f)) return send(res, 400, { error: 'Invalid filter field' });
+        ensureIndex(f);
         sql += ` AND json_extract(data, '$.${f}') = ?`; args.push(v === 'true' ? 1 : v === 'false' ? 0 : isNaN(v) || v === '' ? v : Number(v));
       }
       sql += ` ORDER BY created_at ${order} LIMIT ? OFFSET ?`; args.push(limit, offset);
@@ -608,5 +633,4 @@ http.createServer((req, res) => {
   console.log(`MyDB running on http://localhost:${PORT}`);
   sync.start({ snapshot });
   backupTick(); setInterval(backupTick, 3600000); // snapshot on start, then check hourly
-  if (ADMIN_PASSWORD === 'change-me') console.warn('WARNING: set ADMIN_PASSWORD before deploying!');
 });
