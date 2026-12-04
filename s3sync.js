@@ -109,14 +109,22 @@ async function restoreIfEmpty() {
   if (!db) { console.log('Cloud sync: nothing in the bucket yet, starting fresh.'); return; }
   const tmp = DB_FILE + '.restoring';
   fs.writeFileSync(tmp, await gunzip(db)); fs.renameSync(tmp, DB_FILE);
-  let n = 0;
-  for (const key of await retry(() => list(cfg.prefix + 'files/'))) {
-    const [pid, id] = key.slice((cfg.prefix + 'files/').length).split('/');
-    if (!SAFE.test(pid || '') || !SAFE.test(id || '')) continue;
-    const data = await retry(() => get(key)); if (!data) continue;
-    fs.mkdirSync(path.join(FILES_DIR, pid), { recursive: true }); fs.writeFileSync(path.join(FILES_DIR, pid, id), data); n++;
-  }
-  console.log(`Cloud sync: restored database and ${n} file(s) from the bucket.`);
+  console.log('Cloud sync: restored the database. Uploaded files are fetched from the bucket when first requested.');
+}
+
+// ---------- fetch one uploaded file from the bucket on demand (after a wake-up the local disk is empty) ----------
+const inflight = new Map();
+function fetchFile(pid, id) {
+  if (!enabled || !SAFE.test(pid || '') || !SAFE.test(id || '')) return Promise.resolve(false);
+  const k = pid + '/' + id;
+  if (!inflight.has(k)) inflight.set(k, (async () => {
+    const data = await retry(() => get(`${cfg.prefix}files/${pid}/${id}`), 3);
+    if (!data) return false;
+    fs.mkdirSync(path.join(FILES_DIR, pid), { recursive: true });
+    const tmp = path.join(FILES_DIR, pid, id + '.part'); fs.writeFileSync(tmp, data); fs.renameSync(tmp, path.join(FILES_DIR, pid, id));
+    return true;
+  })().finally(() => inflight.delete(k)));
+  return inflight.get(k);
 }
 
 // ---------- continuous sync ----------
@@ -124,7 +132,8 @@ const status = { enabled, lastSync: null, lastError: null };
 let snapshotFn, timer = null, running = false, isDirty = false, lastHistoryDay = null;
 const fileOps = []; let pumping = false;
 
-const schedule = (sec = SYNC_SEC) => { if (!timer) { timer = setTimeout(flush, sec * 1000); timer.unref?.(); } };
+let gapSec = 0; // grows with the time a snapshot takes, so a big database is synced less often
+const schedule = (sec = Math.max(SYNC_SEC, gapSec)) => { if (!timer) { timer = setTimeout(flush, sec * 1000); timer.unref?.(); } };
 function dirty() { if (!enabled || !snapshotFn) return; isDirty = true; schedule(); }
 async function flush() {
   timer = null;
@@ -132,7 +141,7 @@ async function flush() {
   running = true; isDirty = false;
   try {
     const tmp = path.join(DATA_DIR, '.s3snap.sqlite'); fs.rmSync(tmp, { force: true });
-    snapshotFn(tmp);
+    const t0 = Date.now(); snapshotFn(tmp); gapSec = Math.min(300, Math.ceil((Date.now() - t0) / 1000 * 20));
     const gz = await gzip(fs.readFileSync(tmp)); fs.rmSync(tmp, { force: true });
     await retry(() => put(cfg.prefix + 'mydb.sqlite.gz', gz));
     const day = new Date().toISOString().slice(0, 10);
@@ -186,4 +195,4 @@ function start({ snapshot }) {
   process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);
 }
 
-module.exports = { enabled, restoreIfEmpty, start, dirty, putFile, deleteFile, deleteProject, status: () => ({ ...status, pendingFiles: fileOps.length }), _signV4: signV4, _enc: enc };
+module.exports = { enabled, restoreIfEmpty, fetchFile, start, dirty, putFile, deleteFile, deleteProject, status: () => ({ ...status, pendingFiles: fileOps.length }), _signV4: signV4, _enc: enc };
